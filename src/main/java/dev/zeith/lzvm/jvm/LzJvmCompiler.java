@@ -182,12 +182,13 @@ public class LzJvmCompiler
 		Set<String> varsToReset = new HashSet<>();
 		Set<String> initializedVars = new HashSet<>();
 		
-		Stack<ArgType> stack = new Stack<>();
+		Stack<StackArg> stack = new Stack<>();
 		
 		// --- Emit instructions ---
 		for(int i = 0; i < code.length; i++)
 		{
 			int op = code[i];
+			final int insnIdx = i;
 			
 			switch(op)
 			{
@@ -196,25 +197,25 @@ public class LzJvmCompiler
 					// If nothing is on the stack, replicate LzVM's behavior of returning zero.
 					if(stack.isEmpty()) insn.add(new LdcInsnNode(0.0));
 					insn.add(new InsnNode(DRETURN));
+					break;
 				}
-				break;
 				
 				case LzOpcodes.CONST:
 				{
 					int idx = code[++i];
 					double val = body.dConstTable[idx];
 					insn.add(new LdcInsnNode(val));
-					stack.push(ArgType.DOUBLE);
+					stack.push(doubleArg(insnIdx));
+					break;
 				}
-				break;
 				
 				case LzOpcodes.SCONST:
 				{
 					int constIdx = code[++i];
 					insn.add(new LdcInsnNode(body.sConstTable[constIdx]));
-					stack.push(ArgType.STRING);
+					stack.push(strArg(insnIdx));
+					break;
 				}
-				break;
 				
 				case LzOpcodes.LOAD:
 				{
@@ -230,9 +231,9 @@ public class LzJvmCompiler
 						insn.add(new VarInsnNode(DLOAD, 1 + idx));
 					}
 					
-					stack.push(ArgType.DOUBLE);
+					stack.push(doubleArg(insnIdx));
+					break;
 				}
-				break;
 				
 				case LzOpcodes.STORE:
 				{
@@ -250,8 +251,8 @@ public class LzJvmCompiler
 					{
 						insn.add(new VarInsnNode(DSTORE, 1 + idx));
 					}
+					break;
 				}
-				break;
 				
 				case LzOpcodes.JCALL:
 				{
@@ -270,16 +271,13 @@ public class LzJvmCompiler
 					
 					for(int j = 0; j < call.argCount; j++)
 					{
-						ArgType pop = stack.pop();
 						ArgType expect = call.argTypes[call.argCount - 1 - j];
-						if(pop != expect)
-							throw new LzVMCallNotFoundException(
-									LzOpcodes.opNameIndexed(i, op) + ": Invalid jcall signature. Expected " + expect.desc + " in " + call.descriptor + " but argument " + j + " was " + pop.desc);
+						tryPop(insnIdx, op, stack, expect);
 					}
 					
-					stack.push(call.returnType);
+					stack.push(new StackArg(call.returnType, insnIdx));
+					break;
 				}
-				break;
 				
 				case LzOpcodes.CALL:
 				{
@@ -306,87 +304,140 @@ public class LzJvmCompiler
 					
 					for(int j = call.argCount - 1; j >= 0; j--)
 					{
-						ArgType pop = stack.pop();
 						ArgType expect = call.argTypes[j];
-						if(pop != expect)
-							throw new LzVMCallNotFoundException(
-									LzOpcodes.opNameIndexed(i, op) + ": Invalid call signature. Expected " + expect.desc + " in " + call.descriptor + " but argument " + j + " was " + pop.desc);
+						tryPop(insnIdx, op, stack, expect);
 					}
 					
-					stack.push(call.returnType);
+					stack.push(new StackArg(call.returnType, insnIdx));
+					break;
 				}
-				break;
 				
 				case LzOpcodes.ADD:
 				{
-					ArgType pop2 = stack.pop();
-					ArgType pop1 = stack.pop();
+					StackArg pop2 = stack.pop();
+					StackArg pop1 = stack.pop();
 					
-					if(pop1 == ArgType.STRING || pop2 == ArgType.STRING)
+					if(pop1.type == ArgType.STRING || pop2.type == ArgType.STRING)
 					{
 						// Concatenate string and something else
 						insn.add(mCall(INVOKESTATIC, LzFMath, "concs", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/String;"));
-						stack.push(ArgType.STRING);
+						stack.push(strArg(insnIdx));
 						break;
 					}
 					
 					insn.add(new InsnNode(DADD));
-					stack.push(ArgType.DOUBLE);
+					stack.push(doubleArg(insnIdx));
+					break;
 				}
-				break;
 				case LzOpcodes.SUB:
 				{
 					tryPop(i, op, stack, ArgType.DOUBLE);
 					tryPop(i, op, stack, ArgType.DOUBLE);
 					insn.add(new InsnNode(DSUB));
-					stack.push(ArgType.DOUBLE);
+					stack.push(doubleArg(insnIdx));
+					break;
 				}
-				break;
 				case LzOpcodes.MUL:
 				{
 					tryPop(i, op, stack, ArgType.DOUBLE);
 					tryPop(i, op, stack, ArgType.DOUBLE);
 					insn.add(new InsnNode(DMUL));
-					stack.push(ArgType.DOUBLE);
+					stack.push(doubleArg(insnIdx));
+					break;
 				}
-				break;
 				case LzOpcodes.DIV:
 				{
 					tryPop(i, op, stack, ArgType.DOUBLE);
+					tryPop(i, op, stack, ArgType.DOUBLE);
 					insn.add(new InsnNode(DDIV));
-					stack.push(ArgType.DOUBLE);
+					stack.push(doubleArg(insnIdx));
+					break;
 				}
-				break;
 				case LzOpcodes.MOD:
 				{
 					tryPop(i, op, stack, ArgType.DOUBLE);
+					tryPop(i, op, stack, ArgType.DOUBLE);
 					insn.add(new InsnNode(DREM));
-					stack.push(ArgType.DOUBLE);
+					stack.push(doubleArg(insnIdx));
+					break;
 				}
-				break;
 				case LzOpcodes.EQUALS:
-					insn.add(mCall(INVOKESTATIC, LzFMath, "eqd", "(DD)D")); stack.pop(); break;
+				{
+					tryPop(i, op, stack, ArgType.DOUBLE);
+					tryPop(i, op, stack, ArgType.DOUBLE);
+					insn.add(mCall(INVOKESTATIC, LzFMath, "eqd", "(DD)D"));
+					stack.push(doubleArg(insnIdx));
+					break;
+				}
 				case LzOpcodes.NOT_EQUALS:
-					insn.add(mCall(INVOKESTATIC, LzFMath, "neqd", "(DD)D")); stack.pop(); break;
+				{
+					tryPop(i, op, stack, ArgType.DOUBLE);
+					tryPop(i, op, stack, ArgType.DOUBLE);
+					insn.add(mCall(INVOKESTATIC, LzFMath, "neqd", "(DD)D"));
+					stack.push(doubleArg(insnIdx));
+					break;
+				}
 				case LzOpcodes.GREATER_THAN:
-					insn.add(mCall(INVOKESTATIC, LzFMath, "gtd", "(DD)D")); stack.pop(); break;
+				{
+					tryPop(i, op, stack, ArgType.DOUBLE);
+					tryPop(i, op, stack, ArgType.DOUBLE);
+					insn.add(mCall(INVOKESTATIC, LzFMath, "gtd", "(DD)D"));
+					stack.push(doubleArg(insnIdx));
+					break;
+				}
 				case LzOpcodes.GREATER_EQ_THAN:
-					insn.add(mCall(INVOKESTATIC, LzFMath, "getd", "(DD)D")); stack.pop(); break;
+				{
+					tryPop(i, op, stack, ArgType.DOUBLE);
+					tryPop(i, op, stack, ArgType.DOUBLE);
+					insn.add(mCall(INVOKESTATIC, LzFMath, "getd", "(DD)D"));
+					stack.push(doubleArg(insnIdx));
+					break;
+				}
 				case LzOpcodes.LESS_THAN:
-					insn.add(mCall(INVOKESTATIC, LzFMath, "ltd", "(DD)D")); stack.pop(); break;
+				{
+					tryPop(i, op, stack, ArgType.DOUBLE);
+					tryPop(i, op, stack, ArgType.DOUBLE);
+					insn.add(mCall(INVOKESTATIC, LzFMath, "ltd", "(DD)D"));
+					stack.push(doubleArg(insnIdx));
+					break;
+				}
 				case LzOpcodes.LESS_EQ_THAN:
-					insn.add(mCall(INVOKESTATIC, LzFMath, "letd", "(DD)D")); stack.pop(); break;
+				{
+					tryPop(i, op, stack, ArgType.DOUBLE);
+					tryPop(i, op, stack, ArgType.DOUBLE);
+					insn.add(mCall(INVOKESTATIC, LzFMath, "letd", "(DD)D"));
+					stack.push(doubleArg(insnIdx));
+					break;
+				}
 				case LzOpcodes.COALESCE:
-					insn.add(mCall(INVOKESTATIC, LzFMath, "coald", "(DD)D")); stack.pop(); break;
+				{
+					tryPop(i, op, stack, ArgType.DOUBLE);
+					tryPop(i, op, stack, ArgType.DOUBLE);
+					insn.add(mCall(INVOKESTATIC, LzFMath, "coald", "(DD)D"));
+					stack.push(doubleArg(insnIdx));
+					break;
+				}
 				case LzOpcodes.AND:
-					insn.add(mCall(INVOKESTATIC, LzFMath, "andd", "(DD)D")); stack.pop(); break;
+				{
+					tryPop(i, op, stack, ArgType.DOUBLE);
+					tryPop(i, op, stack, ArgType.DOUBLE);
+					insn.add(mCall(INVOKESTATIC, LzFMath, "andd", "(DD)D"));
+					stack.push(doubleArg(insnIdx));
+					break;
+				}
 				case LzOpcodes.OR:
-					insn.add(mCall(INVOKESTATIC, LzFMath, "ord", "(DD)D")); stack.pop(); break;
+				{
+					tryPop(i, op, stack, ArgType.DOUBLE);
+					tryPop(i, op, stack, ArgType.DOUBLE);
+					insn.add(mCall(INVOKESTATIC, LzFMath, "ord", "(DD)D"));
+					stack.push(doubleArg(insnIdx));
+					break;
+				}
 				case LzOpcodes.NOT:
 				{
 					tryPop(i, op, stack, ArgType.DOUBLE);
 					insn.add(mCall(INVOKESTATIC, LzFMath, "notd", "(D)D"));
-					stack.push(ArgType.DOUBLE);
+					stack.push(doubleArg(insnIdx));
 					break;
 				}
 				case LzOpcodes.FSIN:
@@ -396,7 +447,7 @@ public class LzJvmCompiler
 						insn.add(mCall(INVOKESTATIC, LzFMath, "sind", "(D)D"));
 					else
 						insn.add(mCall(INVOKESTATIC, Math, "sin", "(D)D"));
-					stack.push(ArgType.DOUBLE);
+					stack.push(doubleArg(insnIdx));
 					break;
 				}
 				case LzOpcodes.FCOS:
@@ -406,7 +457,7 @@ public class LzJvmCompiler
 						insn.add(mCall(INVOKESTATIC, LzFMath, "cosd", "(D)D"));
 					else
 						insn.add(mCall(INVOKESTATIC, Math, "cos", "(D)D"));
-					stack.push(ArgType.DOUBLE);
+					stack.push(doubleArg(insnIdx));
 					break;
 				}
 				
@@ -425,12 +476,13 @@ public class LzJvmCompiler
 							"()D"
 					));
 					
-					stack.push(ArgType.DOUBLE);
+					stack.push(doubleArg(insnIdx));
 					
 					if(!initializedVars.contains(nameStr))
 						varsToReset.add(nameStr);
+					
+					break;
 				}
-				break;
 				
 				case LzOpcodes.WRITE:
 				{
@@ -450,54 +502,56 @@ public class LzJvmCompiler
 					));
 					
 					initializedVars.add(nameStr);
+					break;
 				}
-				break;
 				
 				case LzOpcodes.LABEL:
 				{
 					insn.add(labelMap.get(labelIndex.getAndIncrement()));
+					break;
 				}
-				break;
 				
 				case LzOpcodes.JUMP:
 				{
 					int target = code[++i];
 					insn.add(new JumpInsnNode(GOTO, labelMap.get(target)));
+					break;
 				}
-				break;
 				
 				case LzOpcodes.JUMP_IF_FALSE:
 				{
+					tryPop(i, op, stack, ArgType.DOUBLE);
 					int target = code[++i];
 					insn.add(mCall(INVOKESTATIC, LzFMath, "isNotZero", "(D)Z"));
 					insn.add(new JumpInsnNode(IFEQ, labelMap.get(target)));
+					break;
 				}
-				break;
 				
 				case LzOpcodes.JUMP_IF_TRUE:
 				{
+					tryPop(i, op, stack, ArgType.DOUBLE);
 					int target = code[++i];
 					insn.add(mCall(INVOKESTATIC, LzFMath, "isZero", "(D)Z"));
 					insn.add(new JumpInsnNode(IFEQ, labelMap.get(target)));
+					break;
 				}
-				break;
 				
 				case LzOpcodes.TO_STRING:
 				{
-					ArgType pop = stack.pop();
+					StackArg pop = stack.pop();
 					String inDesc = "Ljava/lang/Object;";
-					if(pop == ArgType.DOUBLE) inDesc = pop.jvmDesc;
+					if(pop.type == ArgType.DOUBLE) inDesc = pop.type.jvmDesc;
 					insn.add(mCall(INVOKESTATIC, "java/lang/String", "valueOf", "(" + inDesc + ")Ljava/lang/String;"));
-					stack.push(ArgType.STRING);
+					stack.push(strArg(insnIdx));
+					break;
 				}
-				break;
 				
 				case LzOpcodes.POP:
 				{
 					stack.pop();
 					insn.add(new InsnNode(POP));
+					break;
 				}
-				break;
 				
 				case LzOpcodes.READ_INDEXED:
 				{
@@ -516,12 +570,12 @@ public class LzJvmCompiler
 							"(D" + L_LzVarOp + ")D"
 					));
 					
-					stack.push(ArgType.DOUBLE);
+					stack.push(doubleArg(insnIdx));
 					
 					if(!initializedVars.contains(nameStr))
 						varsToReset.add(nameStr);
+					break;
 				}
-				break;
 				
 				case LzOpcodes.WRITE_INDEXED:
 				{
@@ -543,26 +597,26 @@ public class LzJvmCompiler
 					));
 					
 					initializedVars.add(nameStr);
+					break;
 				}
-				break;
 				
 				case LzOpcodes.MIN:
 				{
 					tryPop(i, op, stack, ArgType.DOUBLE);
 					tryPop(i, op, stack, ArgType.DOUBLE);
 					insn.add(mCall(INVOKESTATIC, Math, "min", "(DD)D"));
-					stack.push(ArgType.DOUBLE);
+					stack.push(doubleArg(insnIdx));
+					break;
 				}
-				break;
 				
 				case LzOpcodes.MAX:
 				{
 					tryPop(i, op, stack, ArgType.DOUBLE);
 					tryPop(i, op, stack, ArgType.DOUBLE);
 					insn.add(mCall(INVOKESTATIC, Math, "max", "(DD)D"));
-					stack.push(ArgType.DOUBLE);
+					stack.push(doubleArg(insnIdx));
+					break;
 				}
-				break;
 				
 				default:
 					throw new IllegalStateException("Unknown opcode: " + LzOpcodes.opNameIndexed(i, op));
@@ -869,12 +923,34 @@ public class LzJvmCompiler
 		return new MethodInsnNode(opcode, owner, name, descriptor);
 	}
 	
-	private void tryPop(int i, int op, Stack<ArgType> stack, ArgType expect)
+	private void tryPop(int i, int op, Stack<StackArg> stack, ArgType expect)
 	{
 		if(stack.isEmpty())
 			throw new LzVMStackUnderflowException(LzOpcodes.opNameIndexed(i, op) + " expected " + expect.desc + " on the stack, but stack is empty.");
-		ArgType popped = stack.pop();
-		if(popped != expect)
-			throw new LzVMException(LzOpcodes.opNameIndexed(i, op) + " expected " + expect.desc + " on the stack, but got " + popped.desc + ".");
+		StackArg pop = stack.pop();
+		if(pop.type != expect)
+			throw new LzVMException(LzOpcodes.opNameIndexed(i, op) + " expected " + expect.desc + " on the stack, but got " + pop.type.desc + " (from I#" + pop.index + ").");
+	}
+	
+	private static StackArg doubleArg(int insnIdx)
+	{
+		return new StackArg(ArgType.DOUBLE, insnIdx);
+	}
+	
+	private static StackArg strArg(int insnIdx)
+	{
+		return new StackArg(ArgType.STRING, insnIdx);
+	}
+	
+	private static class StackArg
+	{
+		private final ArgType type;
+		private final int index;
+		
+		public StackArg(ArgType type, int index)
+		{
+			this.type = type;
+			this.index = index;
+		}
 	}
 }
