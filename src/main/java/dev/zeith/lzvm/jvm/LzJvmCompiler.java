@@ -157,6 +157,11 @@ public class LzJvmCompiler
 		
 		int[] code = body.insnList;
 		
+		// Flow sensitive operand stack analysis. Runs a data flow fixpoint over the control flow graph so that
+		// jumps and loops are handled correctly: every instruction is analyzed with the merged state of all
+		// paths reaching it, instead of whatever a single linear walk happened to leave on the stack.
+		final LzStackAnalyzer stackAnalysis = LzStackAnalyzer.of(body);
+		
 		Map<Integer, LabelNode> labelMap = new HashMap<>();
 		Set<Integer> usedLocals = new HashSet<>();
 		
@@ -185,8 +190,21 @@ public class LzJvmCompiler
 		Stack<StackArg> stack = new Stack<>();
 		
 		// --- Emit instructions ---
-		for(int i = 0; i < code.length; i++)
+		for(int i = 0; i < code.length;)
 		{
+			// Dead code (anything after RETURN/JUMP that no path can reach) is not emitted at all.
+			if(!stackAnalysis.isReachable(i))
+			{
+				i = stackAnalysis.nextOffset(i);
+				continue;
+			}
+			
+			// Re-seed the simulated stack from the analysis result for this instruction, so join points and
+			// loop heads see the merged state of every incoming path rather than only the linear one.
+			stack.clear();
+			for(ArgType t : stackAnalysis.stateBefore(i))
+				stack.push(t == ArgType.DOUBLE ? doubleArg(i) : strArg(i));
+			
 			int op = code[i];
 			final int insnIdx = i;
 			
@@ -531,8 +549,8 @@ public class LzJvmCompiler
 				{
 					tryPop(i, op, stack, ArgType.DOUBLE);
 					int target = code[++i];
-					insn.add(mCall(INVOKESTATIC, LzFMath, "isZero", "(D)Z"));
-					insn.add(new JumpInsnNode(IFEQ, labelMap.get(target)));
+					insn.add(mCall(INVOKESTATIC, LzFMath, "isNotZero", "(D)Z"));
+					insn.add(new JumpInsnNode(IFNE, labelMap.get(target)));
 					break;
 				}
 				
@@ -621,6 +639,8 @@ public class LzJvmCompiler
 				default:
 					throw new IllegalStateException("Unknown opcode: " + LzOpcodes.opNameIndexed(i, op));
 			}
+			
+			i = stackAnalysis.nextOffset(i);
 		}
 		
 		InsnList resetVars = new InsnList();
@@ -635,7 +655,7 @@ public class LzJvmCompiler
 		insn.insert(resetVars);
 		
 		// At the end, always return 0
-		if(insn.getLast().getOpcode() != DRETURN)
+		if(insn.size() == 0 || insn.getLast().getOpcode() != DRETURN)
 		{
 			insn.add(new LdcInsnNode(0.0));
 			insn.add(new InsnNode(DRETURN));
@@ -697,6 +717,13 @@ public class LzJvmCompiler
 		}
 		cn.methods.add(instantiate);
 		//</editor-fold>
+		
+		int maxLocals = 4;
+		for(int local : usedLocals)
+			if(local >= argCount) maxLocals = java.lang.Math.max(maxLocals, local + 3);
+		
+		m.maxLocals = maxLocals;
+		m.maxStack = body.computeInfo().maxStack + 4; // margin for the argument store sequence
 		
 		ClassWriter cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES);
 		cn.accept(cw);
